@@ -1,0 +1,102 @@
+name: Publicar HCO Impresión
+
+# Arma el instalador de HCO Impresión desde el repo privado Jgavino/app-desktop-hco-impresion y, si se marca
+# «publicar», lo deja en la versión fija «hco-impresion» de este repo: el botón Descargar de Farmy apunta ahí y las
+# computadoras que ya lo tienen se actualizan solas (revisan hco-impresion/latest.json). No toca Farmy para Windows.
+#
+# Antes de publicar, sube la versión en app-desktop-hco-impresion (src-tauri/tauri.conf.json y Cargo.toml).
+#
+# Usa los mismos secretos que «Publicar Farmy para Windows». FARMY_APP_TOKEN debe incluir también el repo
+# app-desktop-hco-impresion (Contents: Read-only).
+on:
+  workflow_dispatch:
+    inputs:
+      rama:
+        description: 'Rama de app-desktop-hco-impresion'
+        default: main
+        required: true
+      publicar:
+        description: 'Publicar (las computadoras que lo tienen se actualizan solas)'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publicar-hco-impresion
+  cancel-in-progress: false
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: Jgavino/app-desktop-hco-impresion
+          ref: ${{ inputs.rama }}
+          token: ${{ secrets.FARMY_APP_TOKEN }}
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with: { node-version: 24 }
+
+      - name: Versión
+        id: version
+        shell: bash
+        env: { PUBLICAR: '${{ inputs.publicar }}' }
+        run: |
+          v=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          echo "valor=$v" >> "$GITHUB_OUTPUT"
+          if [ "$PUBLICAR" = "true" ] && gh release view hco-impresion --json assets --jq '.assets[].name' 2>/dev/null | grep -qx "HCO-Impresion-$v.exe"; then
+            echo "::error::La versión $v ya está publicada. Sube la versión en app-desktop-hco-impresion y vuelve a correr."
+            exit 1
+          fi
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with: { workspaces: src-tauri }
+
+      - name: Instalador firmado
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: npx --yes @tauri-apps/cli@2.12.6 build --bundles nsis
+
+      - name: Archivos de la versión
+        shell: bash
+        env: { V: '${{ steps.version.outputs.valor }}' }
+        run: |
+          mkdir salida
+          exe=$(ls src-tauri/target/release/bundle/nsis/*-setup.exe)
+          cp "$exe" "salida/HCO-Impresion-$V.exe"
+          cp "$exe" salida/HCO-Impresion.exe
+          FIRMA=$(cat "$exe.sig") node -e "
+            const v = process.env.V;
+            require('fs').writeFileSync('salida/latest.json', JSON.stringify({
+              version: v, notes: 'HCO Impresión ' + v, pub_date: new Date().toISOString(),
+              platforms: { 'windows-x86_64': { signature: process.env.FIRMA.trim(),
+                url: 'https://github.com/' + process.env.GH_REPO + '/releases/download/hco-impresion/HCO-Impresion-' + v + '.exe' } },
+            }, null, 2));"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: hco-impresion-${{ steps.version.outputs.valor }}
+          path: salida/
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Publicar
+        if: inputs.publicar
+        shell: bash
+        env: { V: '${{ steps.version.outputs.valor }}' }
+        run: |
+          gh release view hco-impresion >/dev/null 2>&1 || gh release create hco-impresion --latest=false \
+            --title 'HCO Impresión para Windows' --notes 'Imprime directo en la ticketera desde el navegador. Siempre la última versión.'
+          # latest.json al final: nadie se actualiza a un instalador que todavía no está
+          gh release upload hco-impresion "salida/HCO-Impresion-$V.exe" salida/HCO-Impresion.exe --clobber
+          gh release upload hco-impresion salida/latest.json --clobber
+          echo "### HCO Impresión $V publicada" >> "$GITHUB_STEP_SUMMARY"
